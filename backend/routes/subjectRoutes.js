@@ -2,6 +2,9 @@ const express = require('express');
 const router = express.Router();
 const Subject = require('../models/Subject');
 const { protect, adminOnly } = require('../middleware/authMiddleware');
+const { UserFactory } = require('../factories/UserFactory');
+const SubjectAccessProxy = require('../proxies/SubjectAccessProxy');
+const eventBus = require('../events/appEventBus');
 
 
 router.get('/test', (req, res) => {
@@ -10,10 +13,57 @@ router.get('/test', (req, res) => {
 
 router.get('/', protect, async (req, res) => {
   try {
-    const subjects = await Subject.find();
+    const subjects = await Subject.find()
+      .populate('teachers', 'name email role')
+      .populate('students', 'name email role');
     res.json(subjects);
   } catch (error) {
     res.status(500).json({ message: 'Failed to fetch subjects' });
+  }
+});
+
+// replaces the teacher list on a subject. no adminOnly here on purpose - the
+// proxy does the access check so it isn't duplicated in two places.
+router.put('/:id/teachers', protect, async (req, res) => {
+  try {
+    const account = UserFactory.create(req.user);
+    const proxy = new SubjectAccessProxy(account);
+    const subject = await proxy.setTeachers(req.params.id, req.body.teacherIds || []);
+    await eventBus.emit('activity.recorded', {
+      actor: req.user._id,
+      action: 'subject.teachers_updated',
+      entityType: 'Subject',
+      entityId: subject._id,
+      message: `${req.user.email} updated teacher assignments for "${subject.name || subject._id}"`,
+      metadata: {
+        teacherIds: req.body.teacherIds || [],
+      },
+    });
+    res.json(subject);
+  } catch (error) {
+    res.status(error.status || 500).json({ message: error.message || 'Failed to assign teachers' });
+  }
+});
+
+// replaces the enrolled student roster on a subject. proxy-guarded the same way.
+router.put('/:id/students', protect, async (req, res) => {
+  try {
+    const account = UserFactory.create(req.user);
+    const proxy = new SubjectAccessProxy(account);
+    const subject = await proxy.setStudents(req.params.id, req.body.studentIds || []);
+    await eventBus.emit('activity.recorded', {
+      actor: req.user._id,
+      action: 'subject.students_updated',
+      entityType: 'Subject',
+      entityId: subject._id,
+      message: `${req.user.email} updated student enrolments for "${subject.name || subject._id}"`,
+      metadata: {
+        studentIds: req.body.studentIds || [],
+      },
+    });
+    res.json(subject);
+  } catch (error) {
+    res.status(error.status || 500).json({ message: error.message || 'Failed to enrol students' });
   }
 });
 
@@ -25,6 +75,16 @@ router.post('/', protect,adminOnly, async (req, res) => {
     const subject = await Subject.create({
       name,
       description,
+    });
+    await eventBus.emit('activity.recorded', {
+      actor: req.user._id,
+      action: 'subject.created',
+      entityType: 'Subject',
+      entityId: subject._id,
+      message: `${req.user.email} created subject "${subject.name}"`,
+      metadata: {
+        description: subject.description,
+      },
     });
     res.status(201).json(subject);
   } catch (error) {
@@ -47,6 +107,17 @@ router.put('/:id', protect, adminOnly, async (req, res) => {
       return res.status(404).json({ message: 'Subject not found' });
     }
 
+    await eventBus.emit('activity.recorded', {
+      actor: req.user._id,
+      action: 'subject.updated',
+      entityType: 'Subject',
+      entityId: subject._id,
+      message: `${req.user.email} updated subject "${subject.name}"`,
+      metadata: {
+        description: subject.description,
+      },
+    });
+
     res.json(subject);
   } catch (error) {
     res.status(500).json({ message: 'Failed to update subject' });
@@ -62,6 +133,14 @@ router.delete('/:id', protect, adminOnly, async (req, res) => {
     if (!subject) {
       return res.status(404).json({ message: 'Subject not found' });
     }
+
+    await eventBus.emit('activity.recorded', {
+      actor: req.user._id,
+      action: 'subject.deleted',
+      entityType: 'Subject',
+      entityId: subject._id,
+      message: `${req.user.email} deleted subject "${subject.name}"`,
+    });
 
     res.json({ message: 'Subject deleted successfully' });
   } catch (error) {
